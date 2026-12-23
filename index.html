@@ -1,0 +1,743 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Nightly — Habit Tracker</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@500;600&display=swap" rel="stylesheet">
+<body>
+<div class="wrap" id="app">
+  <header class="top">
+    <div class="title-block">
+      <div>
+        <span class="eyebrow">Tonight's check-in</span>
+        <h1>Nightly</h1>
+      </div>
+    </div>
+  </header>
+  <div class="empty-msg">Loading your tracker…</div>
+</div>
+
+<script>
+(function(){
+  const DEFAULT_HABITS = [
+    {id:'h1', emoji:'🏋️', name:'Workout'},
+    {id:'h2', emoji:'🎓', name:'College'},
+    {id:'h3', emoji:'💻', name:'Coding / DSA'},
+    {id:'h4', emoji:'📚', name:'Study'},
+    {id:'h5', emoji:'🕉️', name:'Bhagavad Gita'},
+    {id:'h6', emoji:'📖', name:'Reading'},
+    {id:'h7', emoji:'🧘', name:'Meditation'},
+    {id:'h8', emoji:'🎬', name:'YouTube / Content'},
+  ];
+  const SUCCESS_THRESHOLD = 80;
+
+  let habits = [];
+  let entries = {};
+  let userName = '';
+  let showManage = false;
+  let saveTimer = null;
+  let viewMonthKey = null;
+
+  const app = document.getElementById('app');
+
+  // ---------- date helpers ----------
+  function keyFor(d){
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+  }
+  function todayKey(){ return keyFor(new Date()); }
+  function addDays(d, n){ const c = new Date(d); c.setDate(c.getDate()+n); return c; }
+  function fmtLabel(d){
+    return d.toLocaleDateString(undefined, {weekday:'long', month:'long', day:'numeric'});
+  }
+  function shortDow(d){ return d.toLocaleDateString(undefined,{weekday:'short'}).slice(0,2); }
+
+  // ---------- storage (plain localStorage — works fully offline) ----------
+  async function loadData(){
+    try{
+      const h = localStorage.getItem('nightly_habits');
+      habits = h ? JSON.parse(h) : DEFAULT_HABITS.slice();
+    }catch(e){ habits = DEFAULT_HABITS.slice(); }
+    try{
+      const e = localStorage.getItem('nightly_entries');
+      entries = e ? JSON.parse(e) : {};
+    }catch(e){ entries = {}; }
+    try{
+      userName = localStorage.getItem('nightly_name') || '';
+    }catch(e){ userName = ''; }
+  }
+  async function saveHabits(){
+    try{ localStorage.setItem('nightly_habits', JSON.stringify(habits)); }
+    catch(e){ console.error('save habits failed', e); }
+  }
+  async function saveEntries(){
+    try{ localStorage.setItem('nightly_entries', JSON.stringify(entries)); }
+    catch(e){ console.error('save entries failed', e); }
+  }
+  async function saveName(){
+    try{ localStorage.setItem('nightly_name', userName); }
+    catch(e){ console.error('save name failed', e); }
+  }
+
+  function ensureToday(){
+    const k = todayKey();
+    if(!entries[k]) entries[k] = {habits:{}, reflection:{accomplish:'', wrong:'', improve:''}, isBreak:false};
+    if(!entries[k].habits) entries[k].habits = {};
+    if(!entries[k].reflection) entries[k].reflection = {accomplish:'', wrong:'', improve:''};
+    if(entries[k].isBreak === undefined) entries[k].isBreak = false;
+    return entries[k];
+  }
+
+  function monthKeyOf(dateKey){ return dateKey.slice(0,7); }
+  function breaksUsedInMonth(mKey, excludeKey){
+    return Object.keys(entries).filter(k=>
+      monthKeyOf(k)===mKey && entries[k].isBreak && k!==excludeKey
+    ).length;
+  }
+
+  function monthLabel(mKey){
+    const [y,m] = mKey.split('-').map(Number);
+    return new Date(y, m-1, 1).toLocaleDateString(undefined, {month:'long', year:'numeric'});
+  }
+  function shiftMonth(mKey, delta){
+    const [y,m] = mKey.split('-').map(Number);
+    const d = new Date(y, m-1+delta, 1);
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
+  }
+  function daysInMonth(mKey){
+    const [y,m] = mKey.split('-').map(Number);
+    return new Date(y, m, 0).getDate();
+  }
+  function firstWeekdayOfMonth(mKey){
+    const [y,m] = mKey.split('-').map(Number);
+    return new Date(y, m-1, 1).getDay();
+  }
+  function monthStats(mKey){
+    const totalDays = daysInMonth(mKey);
+    let trackedCount=0, successCount=0, breakCount=0, sumEff=0, sumCountForAvg=0;
+    for(let day=1; day<=totalDays; day++){
+      const key = `${mKey}-${String(day).padStart(2,'0')}`;
+      const entry = entries[key];
+      if(!entry) continue;
+      const stat = computeDayEff(entry, key);
+      if(!stat) continue;
+      trackedCount++;
+      if(stat.isBreak) breakCount++;
+      else { sumEff += stat.efficiency; sumCountForAvg++; }
+      if(stat.efficiency >= SUCCESS_THRESHOLD) successCount++;
+    }
+    const avg = sumCountForAvg ? Math.round(sumEff/sumCountForAvg) : 0;
+    return {trackedCount, successCount, breakCount, avg, totalDays};
+  }
+
+  // ---------- stats engine ----------
+  function activeHabitsOn(dateKey){
+    if(!dateKey) return habits;
+    return habits.filter(h => !h.createdAt || h.createdAt <= dateKey);
+  }
+  function computeDayEff(entry, dateKey){
+    if(!entry) return null;
+    const activeHabits = activeHabitsOn(dateKey);
+    if(!activeHabits.length) return null;
+    let done=0, skipped=0;
+    activeHabits.forEach(h=>{
+      const s = entry.habits[h.id];
+      if(s==='done') done++;
+      else if(s==='skip') skipped++;
+    });
+    const total = activeHabits.length;
+    const denom = total - skipped;
+    let efficiency = denom<=0 ? 100 : Math.round((done/denom)*100);
+    if(entry.isBreak) efficiency = 100;
+    return {efficiency, done, total, skipped, isBreak: !!entry.isBreak};
+  }
+
+  function currentStreak(){
+    let streak = 0;
+    let d = new Date();
+    const tKey = todayKey();
+    while(true){
+      const k = keyFor(d);
+      const entry = entries[k];
+      if(!entry){
+        if(k === tKey){ d = addDays(d,-1); continue; }
+        break;
+      }
+      const stat = computeDayEff(entry, k);
+      if(stat && stat.efficiency >= SUCCESS_THRESHOLD){
+        streak++;
+        d = addDays(d,-1);
+      } else break;
+    }
+    return streak;
+  }
+
+  function bestStreak(){
+    const dates = Object.keys(entries).sort();
+    let best = 0, run = 0, prev = null;
+    dates.forEach(k=>{
+      const stat = computeDayEff(entries[k], k);
+      const success = stat && stat.efficiency >= SUCCESS_THRESHOLD;
+      if(success){
+        if(prev){
+          const expected = keyFor(addDays(new Date(prev+'T00:00:00'),1));
+          run = (expected === k) ? run+1 : 1;
+        } else run = 1;
+        best = Math.max(best, run);
+        prev = k;
+      } else {
+        run = 0; prev = null;
+      }
+    });
+    return Math.max(best, currentStreak());
+  }
+
+  function weeklyOverview(){
+    const days = [];
+    for(let i=6;i>=0;i--){
+      const d = addDays(new Date(), -i);
+      const k = keyFor(d);
+      const stat = computeDayEff(entries[k], k);
+      days.push({label: shortDow(d), key:k, eff: stat ? stat.efficiency : null, isBreak: stat ? stat.isBreak : false});
+    }
+    const tracked = days.filter(x=>x.eff!==null && !x.isBreak);
+    const avg = tracked.length ? Math.round(tracked.reduce((a,b)=>a+b.eff,0)/tracked.length) : 0;
+    return {days, avg};
+  }
+
+  function trendChart(days){
+    const width=560, height=170, padL=30, padR=12, padT=14, padB=18;
+    const innerW = width-padL-padR;
+    const innerH = height-padT-padB;
+    const pts = [];
+    for(let i=days-1;i>=0;i--){
+      const d = addDays(new Date(), -i);
+      const k = keyFor(d);
+      const stat = computeDayEff(entries[k], k);
+      pts.push({key:k, eff: stat ? stat.efficiency : null, isBreak: stat ? stat.isBreak : false});
+    }
+    const n = pts.length;
+    const stepX = n>1 ? innerW/(n-1) : 0;
+    const xy = pts.map((p,i)=>{
+      const x = padL + i*stepX;
+      const y = p.eff===null ? null : padT + (100-p.eff)/100*innerH;
+      return {...p, x, y};
+    });
+    let d = '', drawing=false;
+    xy.forEach(p=>{
+      if(p.y===null){ drawing=false; return; }
+      d += (drawing ? 'L ' : 'M ') + p.x.toFixed(1) + ' ' + p.y.toFixed(1) + ' ';
+      drawing = true;
+    });
+    const thresholdY = padT + (100-SUCCESS_THRESHOLD)/100*innerH;
+    const dots = xy.filter(p=>p.y!==null).map(p=>
+      `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${p.isBreak?3.2:2.4}" class="${p.isBreak?'trend-dot-break':'trend-dot'}"><title>${p.key}: ${p.isBreak?'Break day':p.eff+'%'}</title></circle>`
+    ).join('');
+    const svg = `
+      <svg viewBox="0 0 ${width} ${height}" class="trend-svg" preserveAspectRatio="none">
+        <line x1="${padL}" y1="${thresholdY.toFixed(1)}" x2="${width-padR}" y2="${thresholdY.toFixed(1)}" class="trend-goal-line"></line>
+        <text x="${width-padR}" y="${(thresholdY-5).toFixed(1)}" text-anchor="end" class="trend-goal-label">${SUCCESS_THRESHOLD}% goal</text>
+        <path d="${d.trim()}" class="trend-line"></path>
+        ${dots}
+      </svg>`;
+    const trackedNonBreak = xy.filter(p=>p.eff!==null && !p.isBreak);
+    const avg = trackedNonBreak.length ? Math.round(trackedNonBreak.reduce((a,b)=>a+b.eff,0)/trackedNonBreak.length) : 0;
+    const trackedCount = xy.filter(p=>p.eff!==null).length;
+    return {svg, avg, trackedCount};
+  }
+
+  function habitStats(h){
+    let done=0, notDone=0;
+    const dates = Object.keys(entries).sort();
+    dates.forEach(k=>{
+      const s = entries[k].habits ? entries[k].habits[h.id] : undefined;
+      if(s==='done') done++;
+      else if(s==='not_done') notDone++;
+    });
+    const totalCounted = done+notDone;
+    const pct = totalCounted ? Math.round((done/totalCounted)*100) : 0;
+
+    // per-habit streak: walk backward from today. 'skip' and break days are neutral,
+    // not_done or a missing past day breaks the streak
+    let streak = 0;
+    let d = new Date();
+    const tKey = todayKey();
+    while(true){
+      const k = keyFor(d);
+      const entry = entries[k];
+      if(!entry || (entry.habits[h.id]===undefined && !entry.isBreak)){
+        if(k===tKey){ d = addDays(d,-1); continue; }
+        break;
+      }
+      if(entry.isBreak && entry.habits[h.id]===undefined){ d = addDays(d,-1); continue; }
+      const s = entry.habits[h.id];
+      if(s==='done'){ streak++; d = addDays(d,-1); }
+      else if(s==='skip'){ d = addDays(d,-1); }
+      else break;
+    }
+    return {pct, streak, total: done};
+  }
+
+  // ---------- rendering ----------
+  function render(){
+    const today = new Date();
+    const entry = ensureToday();
+    const stat = computeDayEff(entry, todayKey()) || {efficiency:0, done:0, total:habits.length, skipped:0};
+    const cStreak = currentStreak();
+    const bStreak = bestStreak();
+    const week = weeklyOverview();
+    const trend = trendChart(30);
+    const mKey = monthKeyOf(todayKey());
+    const usedThisMonth = breaksUsedInMonth(mKey, null) ;
+    const breaksLeft = Math.max(0, 4 - usedThisMonth);
+
+    if(!viewMonthKey) viewMonthKey = mKey;
+    const isViewingCurrentMonth = viewMonthKey === mKey;
+    const mStats = monthStats(viewMonthKey);
+    const leadingBlanks = firstWeekdayOfMonth(viewMonthKey);
+    const totalDaysInView = daysInMonth(viewMonthKey);
+    const tKey = todayKey();
+    const calCells = [];
+    for(let day=1; day<=totalDaysInView; day++){
+      const dKey = `${viewMonthKey}-${String(day).padStart(2,'0')}`;
+      const isFuture = dKey > tKey;
+      const dayStat = isFuture ? null : computeDayEff(entries[dKey], dKey);
+      let cls = 'cell-empty';
+      if(isFuture) cls = 'cell-future';
+      else if(dayStat){
+        if(dayStat.isBreak) cls = 'cell-break';
+        else if(dayStat.efficiency >= 80) cls = 'cell-success';
+        else if(dayStat.efficiency >= 50) cls = 'cell-mid';
+        else cls = 'cell-low';
+      }
+      calCells.push({day, dKey, cls, isToday: dKey===tKey, isFuture, title: isFuture ? '' : (dayStat ? (dayStat.isBreak ? 'Break day' : dayStat.efficiency+'%') : 'Not tracked')});
+    }
+
+    const circumference = 2 * Math.PI * 46;
+    const dash = circumference * (stat.efficiency/100);
+
+    let html = `
+      <header class="top">
+        <div class="title-block">
+          <div>
+            <span class="eyebrow">Tonight's check-in</span>
+            <h1>Nightly</h1>
+          </div>
+          <button class="owner" id="editNameBtn" title="Tap to change your name">${escapeHtml(userName)} ✎</button>
+        </div>
+        <div class="date">${fmtLabel(today)}</div>
+      </header>
+
+      <div class="grid-layout">
+      <div class="col-left">
+
+      <div class="card">
+        <div class="dash">
+          <div class="ring-wrap">
+            <svg viewBox="0 0 100 100">
+              <circle class="ring-bg" cx="50" cy="50" r="46"></circle>
+              <circle class="ring-fg" cx="50" cy="50" r="46"
+                stroke-dasharray="${dash} ${circumference}"></circle>
+            </svg>
+            <div class="ring-center">
+              <div class="pct">${stat.efficiency}%</div>
+              <div class="lbl">today</div>
+            </div>
+          </div>
+          <div class="dash-stats">
+            <div class="stat-item"><div class="n">${stat.done} / ${stat.total}</div><div class="l">Completed</div></div>
+            <div class="stat-item streak"><div class="n">🔥 ${cStreak}d</div><div class="l">Current streak</div></div>
+            <div class="stat-item best"><div class="n">🏆 ${bStreak}d</div><div class="l">Best streak</div></div>
+            <div class="stat-item"><div class="n">${stat.skipped}</div><div class="l">Skipped</div></div>
+          </div>
+        </div>
+        <div class="break-bar">
+          <button id="breakToggle" class="break-btn ${entry.isBreak ? 'active' : ''}" ${(!entry.isBreak && breaksLeft<=0) ? 'disabled' : ''}>
+            <span class="break-icon">☕</span>
+            <span class="break-label">${entry.isBreak ? 'Break day — tap to undo' : (breaksLeft<=0 ? 'No breaks left' : 'Mark today as a break day')}</span>
+          </button>
+          <div class="break-meta">
+            <div class="break-dots">
+              ${[0,1,2,3].map(i=>`<span class="dot ${i < usedThisMonth ? 'used' : ''} ${entry.isBreak && i===usedThisMonth-1 ? 'current' : ''}"></span>`).join('')}
+            </div>
+            <div class="break-count">${breaksLeft} of 4 left this month</div>
+          </div>
+          <div class="break-msg" id="breakMsg"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Mark your habits <span class="sub">tap ✓ / ✗ / —</span></h2>
+        ${entry.isBreak ? `<div class="break-note">☕ Today's a break day — your streak and efficiency are protected. Still feel free to mark anything you actually did.</div>` : ''}
+        ${habits.length ? habits.map(h=>{
+          const s = entry.habits[h.id];
+          return `
+          <div class="habit-row">
+            <div class="emoji">${h.emoji}</div>
+            <div class="name">${escapeHtml(h.name)}</div>
+            <div class="tri">
+              <button data-hid="${h.id}" data-status="done" class="done ${s==='done'?'active':''}" title="Done">✓</button>
+              <button data-hid="${h.id}" data-status="not_done" class="not_done ${s==='not_done'?'active':''}" title="Not done">✗</button>
+              <button data-hid="${h.id}" data-status="skip" class="skip ${s==='skip'?'active':''}" title="Skipped">—</button>
+            </div>
+          </div>`;
+        }).join('') : `<div class="empty-msg">No habits yet — add one below.</div>`}
+      </div>
+
+      <div class="card refl">
+        <h2>Nightly review</h2>
+        <label for="accomplish">What did I accomplish today?</label>
+        <textarea id="accomplish" placeholder="Wrote the streak logic, went to the gym…">${escapeHtml(entry.reflection.accomplish)}</textarea>
+        <label for="wrong">What went wrong?</label>
+        <textarea id="wrong" placeholder="Skipped reading, got distracted after lunch…">${escapeHtml(entry.reflection.wrong)}</textarea>
+        <label for="improve">What will I improve tomorrow?</label>
+        <textarea id="improve" placeholder="Start DSA before opening YouTube…">${escapeHtml(entry.reflection.improve)}</textarea>
+        <div class="save-hint" id="saveHint"></div>
+      </div>
+
+      </div>
+      <div class="col-right">
+
+      <div class="card">
+        <h2>This week <span class="sub">last 7 days</span></h2>
+        <div class="week-row">
+          ${week.days.map(d=>{
+            const h = d.eff===null ? 0 : Math.max(6, (d.eff/100)*54);
+            const isEmpty = d.eff===null;
+            return `
+            <div class="week-day">
+              <div class="bar-track" title="${d.isBreak ? 'Break day' : (isEmpty ? 'Not tracked' : d.eff+'%')}">
+                <div class="bar-fill ${isEmpty?'empty':''} ${d.isBreak?'break':''}" style="height:${isEmpty?0:h}px"></div>
+              </div>
+              <div class="dlabel">${d.isBreak ? '☕' : d.label}</div>
+            </div>`;
+          }).join('')}
+        </div>
+        <div class="week-avg">Weekly average — <b>${week.avg}%</b></div>
+      </div>
+
+      <div class="card">
+        <h2>Efficiency trend <span class="sub">last 30 days</span></h2>
+        ${trend.svg}
+        <div class="trend-foot">
+          <span>${trend.trackedCount} of 30 days tracked</span>
+          <span>30-day avg — <b>${trend.avg}%</b></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>This month</h2>
+        <div class="month-nav">
+          <button id="prevMonth" title="Previous month">‹</button>
+          <div class="month-nav-label">${monthLabel(viewMonthKey)}</div>
+          <button id="nextMonth" title="Next month" ${isViewingCurrentMonth ? 'disabled' : ''}>›</button>
+        </div>
+        <div class="cal-grid">
+          ${['S','M','T','W','T','F','S'].map(d=>`<div class="cal-dow">${d}</div>`).join('')}
+          ${Array.from({length:leadingBlanks}).map(()=>'<div class="cal-cell blank"></div>').join('')}
+          ${calCells.map(c=>`<div class="cal-cell ${c.cls} ${c.isToday?'is-today':''} ${c.isFuture?'':'clickable'}" title="${c.title}" ${c.isFuture?'':`data-day-key="${c.dKey}"`}>${c.day}</div>`).join('')}
+        </div>
+        <div class="month-stats-row">
+          <div class="mstat"><div class="n">${mStats.avg}%</div><div class="l">Monthly avg</div></div>
+          <div class="mstat"><div class="n">${mStats.successCount}</div><div class="l">Successful days</div></div>
+          <div class="mstat"><div class="n">${mStats.trackedCount}/${mStats.totalDays}</div><div class="l">Days tracked</div></div>
+          <div class="mstat"><div class="n">☕ ${mStats.breakCount}</div><div class="l">Break days used</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Habit stats <span class="sub">all-time</span></h2>
+        ${habits.length ? habits.map(h=>{
+          const hs = habitStats(h);
+          return `
+          <div class="hstat-row">
+            <div class="emoji">${h.emoji}</div>
+            <div class="name">${escapeHtml(h.name)}</div>
+            <div class="bar-bg"><div class="bar-fg" style="width:${hs.pct}%"></div></div>
+            <div class="pct">${hs.pct}%</div>
+            <div class="streak">🔥${hs.streak}d</div>
+          </div>`;
+        }).join('') : `<div class="empty-msg">Nothing to show yet.</div>`}
+      </div>
+
+      <button class="manage-toggle" id="manageToggle">${showManage ? '▲ Hide habit manager' : '⚙ Manage habits'}</button>
+
+      ${showManage ? renderManage() : ''}
+
+      </div>
+      </div>
+
+      <footer>No login. No servers. Just your streak.</footer>
+    `;
+
+    app.innerHTML = html;
+    attachHandlers();
+  }
+
+  function renderManage(){
+    return `
+      <div class="card" id="manageCard">
+        <h2>Manage habits</h2>
+        ${habits.map(h=>`
+          <div class="manage-row" data-hid="${h.id}">
+            <input type="text" class="emoji-in edit-emoji" value="${escapeAttr(h.emoji)}" maxlength="4">
+            <input type="text" class="name-in edit-name" value="${escapeAttr(h.name)}" maxlength="40">
+            <button class="del" data-del="${h.id}" title="Remove">✕</button>
+          </div>
+        `).join('')}
+        <div class="add-habit-form">
+          <input type="text" id="newEmoji" class="emoji-in" placeholder="🎯" maxlength="4">
+          <input type="text" id="newName" class="name-in" placeholder="New habit name" maxlength="40" style="flex:1">
+          <button id="addHabitBtn">Add</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function escapeHtml(s){
+    return (s||'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function escapeAttr(s){ return escapeHtml(s); }
+
+  // ---------- event handling ----------
+  function attachHandlers(){
+    document.querySelectorAll('.tri button').forEach(btn=>{
+      btn.addEventListener('click', async ()=>{
+        const hid = btn.dataset.hid;
+        const status = btn.dataset.status;
+        const entry = ensureToday();
+        entry.habits[hid] = entry.habits[hid] === status ? undefined : status;
+        if(entry.habits[hid] === undefined) delete entry.habits[hid];
+        render();
+        await saveEntries();
+      });
+    });
+
+    ['accomplish','wrong','improve'].forEach(id=>{
+      const el = document.getElementById(id);
+      if(!el) return;
+      el.addEventListener('input', ()=>{
+        const entry = ensureToday();
+        entry.reflection[id] = el.value;
+        const hint = document.getElementById('saveHint');
+        if(hint) hint.textContent = 'Saving…';
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(async ()=>{
+          await saveEntries();
+          const h2 = document.getElementById('saveHint');
+          if(h2) h2.textContent = 'Saved ✓';
+        }, 500);
+      });
+    });
+
+    const manageToggle = document.getElementById('manageToggle');
+    if(manageToggle){
+      manageToggle.addEventListener('click', ()=>{
+        showManage = !showManage;
+        render();
+      });
+    }
+
+    document.querySelectorAll('.cal-cell.clickable').forEach(cell=>{
+      cell.addEventListener('click', ()=>{
+        const key = cell.dataset.dayKey;
+        if(key) showDayDetail(key);
+      });
+    });
+
+    const prevMonthBtn = document.getElementById('prevMonth');
+    if(prevMonthBtn){
+      prevMonthBtn.addEventListener('click', ()=>{
+        viewMonthKey = shiftMonth(viewMonthKey, -1);
+        render();
+      });
+    }
+    const nextMonthBtn = document.getElementById('nextMonth');
+    if(nextMonthBtn){
+      nextMonthBtn.addEventListener('click', ()=>{
+        if(nextMonthBtn.disabled) return;
+        const currentMKey = monthKeyOf(todayKey());
+        const candidate = shiftMonth(viewMonthKey, 1);
+        if(candidate > currentMKey) return;
+        viewMonthKey = candidate;
+        render();
+      });
+    }
+
+    const editNameBtn = document.getElementById('editNameBtn');
+    if(editNameBtn){
+      editNameBtn.addEventListener('click', ()=> renderWelcome(userName));
+    }
+
+    const breakToggle = document.getElementById('breakToggle');
+    if(breakToggle){
+      breakToggle.addEventListener('click', async ()=>{
+        if(breakToggle.disabled) return;
+        const entry = ensureToday();
+        const tKey = todayKey();
+        const mKey = monthKeyOf(tKey);
+        if(!entry.isBreak){
+          const used = breaksUsedInMonth(mKey, tKey);
+          if(used >= 4){
+            const msg = document.getElementById('breakMsg');
+            if(msg){
+              msg.textContent = "No break days left this month.";
+              msg.classList.add('show');
+              setTimeout(()=> msg.classList.remove('show'), 2200);
+            }
+            return;
+          }
+          entry.isBreak = true;
+        } else {
+          entry.isBreak = false;
+        }
+        render();
+        await saveEntries();
+      });
+    }
+
+    document.querySelectorAll('[data-del]').forEach(btn=>{
+      btn.addEventListener('click', async ()=>{
+        const id = btn.dataset.del;
+        const h = habits.find(x=>x.id===id);
+        if(h && confirm(`Remove "${h.name}"? Your history for it will be kept but it won't be tracked going forward.`)){
+          habits = habits.filter(x=>x.id!==id);
+          await saveHabits();
+          render();
+        }
+      });
+    });
+
+    document.querySelectorAll('.manage-row').forEach(row=>{
+      const hid = row.dataset.hid;
+      const emojiIn = row.querySelector('.edit-emoji');
+      const nameIn = row.querySelector('.edit-name');
+      const commit = async ()=>{
+        const h = habits.find(x=>x.id===hid);
+        if(!h) return;
+        h.emoji = emojiIn.value.trim() || h.emoji;
+        h.name = nameIn.value.trim() || h.name;
+        await saveHabits();
+      };
+      emojiIn.addEventListener('change', commit);
+      nameIn.addEventListener('change', commit);
+    });
+
+    const addBtn = document.getElementById('addHabitBtn');
+    if(addBtn){
+      addBtn.addEventListener('click', async ()=>{
+        const emojiIn = document.getElementById('newEmoji');
+        const nameIn = document.getElementById('newName');
+        const name = nameIn.value.trim();
+        if(!name) { nameIn.focus(); return; }
+        const emoji = emojiIn.value.trim() || '✅';
+        const id = 'h_' + Date.now();
+        habits.push({id, emoji, name, createdAt: todayKey()});
+        await saveHabits();
+        render();
+      });
+    }
+
+  }
+
+  // ---------- day detail modal ----------
+  function fmtFullDate(dateKey){
+    const [y,m,d] = dateKey.split('-').map(Number);
+    return new Date(y, m-1, d).toLocaleDateString(undefined, {weekday:'long', month:'long', day:'numeric', year:'numeric'});
+  }
+  function showDayDetail(dateKey){
+    const entry = entries[dateKey];
+    const stat = entry ? computeDayEff(entry, dateKey) : null;
+
+    let tagHtml = '';
+    if(stat){
+      if(stat.isBreak) tagHtml = `<span class="modal-tag break">☕ Break day</span>`;
+      else if(stat.efficiency >= SUCCESS_THRESHOLD) tagHtml = `<span class="modal-tag success">✓ Successful day</span>`;
+      else tagHtml = `<span class="modal-tag fail">Below target</span>`;
+    }
+
+    const habitRows = activeHabitsOn(dateKey).map(h=>{
+      const s = entry && entry.habits ? entry.habits[h.id] : undefined;
+      const icon = s==='done' ? '✓' : s==='not_done' ? '✗' : s==='skip' ? '—' : '·';
+      const cls = s==='done' ? 'done' : s==='not_done' ? 'not_done' : s==='skip' ? 'skip' : 'none';
+      return `<div class="modal-habit-row"><span class="st ${cls}">${icon}</span><span>${h.emoji} ${escapeHtml(h.name)}</span></div>`;
+    }).join('');
+
+    const refl = entry ? entry.reflection : null;
+    const reflField = (label, val)=>`
+      <div class="rlabel">${label}</div>
+      <div class="rtext ${!val ? 'empty':''}">${val ? escapeHtml(val) : 'Nothing recorded'}</div>`;
+
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+    overlay.innerHTML = `
+      <div class="modal-card">
+        <div class="modal-head">
+          <div>
+            <h3>${fmtFullDate(dateKey)}</h3>
+            <div class="modal-eff">${stat ? stat.efficiency+'% · '+stat.done+'/'+stat.total+' completed' : 'No entry for this day'}</div>
+          </div>
+          <button class="modal-close" id="modalCloseBtn">✕</button>
+        </div>
+        ${tagHtml}
+        ${entry ? `
+          <div class="modal-habits">${habitRows}</div>
+          <div class="modal-refl">
+            ${reflField('What I accomplished', refl.accomplish)}
+            ${reflField('What went wrong', refl.wrong)}
+            ${reflField('What to improve', refl.improve)}
+          </div>
+        ` : `<div class="empty-msg">You didn't open the tracker this day.</div>`}
+      </div>
+    `;
+    document.body.appendChild(overlay);
+    const close = ()=> overlay.remove();
+    overlay.addEventListener('click', (e)=>{ if(e.target === overlay) close(); });
+    document.getElementById('modalCloseBtn').addEventListener('click', close);
+    document.addEventListener('keydown', function esc(e){
+      if(e.key==='Escape'){ close(); document.removeEventListener('keydown', esc); }
+    });
+  }
+
+  // ---------- welcome / name entry ----------
+  function renderWelcome(prefill){
+    prefill = prefill || '';
+    app.innerHTML = `
+      <div class="welcome-wrap">
+        <div class="eyebrow">Tonight's check-in</div>
+        <h1>Nightly</h1>
+        <p>A simple nightly habit tracker. Whose streak are we keeping tonight?</p>
+        <div class="welcome-card">
+          <label for="nameInput">Your name</label>
+          <input type="text" id="nameInput" placeholder="e.g. Asha Rao" maxlength="40" value="${escapeAttr(prefill)}" autocomplete="off">
+          <button id="startBtn">${prefill ? 'Save' : "Let's go"}</button>
+          <div class="hint">Saved only on this device, in this browser.</div>
+        </div>
+      </div>
+    `;
+    const input = document.getElementById('nameInput');
+    const btn = document.getElementById('startBtn');
+    input.focus();
+    const commit = async ()=>{
+      const val = input.value.trim();
+      if(!val){ input.focus(); return; }
+      userName = val;
+      await saveName();
+      render();
+    };
+    btn.addEventListener('click', commit);
+    input.addEventListener('keydown', (e)=>{ if(e.key==='Enter') commit(); });
+  }
+
+  // ---------- boot ----------
+  (async function init(){
+    await loadData();
+    if(!userName){ renderWelcome(); }
+    else { render(); }
+  })();
+})();
+</script>
+  <script src="js/app.js" defer></script>
+</body>
+</html>
